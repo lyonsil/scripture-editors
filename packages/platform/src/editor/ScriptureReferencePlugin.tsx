@@ -47,8 +47,21 @@ export default function ScriptureReferencePlugin({
   onScrRefChange: (scrRef: SerializedVerseRef) => void;
 }): null {
   const [editor] = useLexicalComposerContext();
-  /** Prevents the cursor being moved again after a selection has changed. */
-  const hasSelectionChangedRef = useRef(false);
+  /**
+   * Chapter/verse pairs this editor itself reported via `onScrRefChange` whose host round-trip
+   * echo has not yet come back as a `scrRef` prop change. The host echo is asynchronous (a papi
+   * settings round trip, observed ~100-900ms in Platform.Bible), so a single "selection changed"
+   * boolean is not a safe suppression: every intervening SELECTION_CHANGE overwrote it, and a
+   * keystroke that recomputed the same verse as the still-old prop reset it to `false` — the late
+   * echo then yanked the caret to the verse/para start mid-typing (Task 15 QA items 1-4: caret
+   * ejected to the `\s1` glyph ~190ms after typing `\`). Keying the suppression on the emitted
+   * VALUES is clobber-proof: an incoming ref matching an in-flight emission is our own echo (skip
+   * the move, consume it and any staler in-flight entries); anything else is genuine external
+   * navigation (clear the list and move). Only chapter/verse are compared — the incoming-scrRef
+   * effect itself only keys on them; book navigation flows through the BookNode listeners instead.
+   * Bounded so a host that never echoes can't grow it.
+   */
+  const emittedScrRefsRef = useRef<{ chapterNum: number; verseNum: number }[]>([]);
   /** Prevents the `scrRef` updating again after the cursor has moved. */
   const hasCursorMovedRef = useRef(false);
   const { book, chapterNum, verseNum } = scrRef;
@@ -111,12 +124,20 @@ export default function ScriptureReferencePlugin({
 
   // Scripture Reference changed
   useEffect(() => {
-    if (hasSelectionChangedRef.current) hasSelectionChangedRef.current = false;
-    else {
-      editor.update(() => $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef), {
-        tag: CURSOR_CHANGE_TAG,
-      });
+    const emitted = emittedScrRefsRef.current;
+    const matchIndex = emitted.findIndex(
+      (ref) => ref.chapterNum === chapterNum && ref.verseNum === verseNum,
+    );
+    if (matchIndex >= 0) {
+      // Our own report echoed back by the host: consume it — and any staler in-flight
+      // emissions before it — without moving the caret (see emittedScrRefsRef above).
+      emitted.splice(0, matchIndex + 1);
+      return;
     }
+    emitted.length = 0; // genuine external navigation supersedes any in-flight echoes
+    editor.update(() => $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef), {
+      tag: CURSOR_CHANGE_TAG,
+    });
   }, [editor, chapterNum, verseNum]);
 
   // Selection changed
@@ -132,7 +153,7 @@ export default function ScriptureReferencePlugin({
               chapterNum,
               verseNum,
               onScrRefChange,
-              hasSelectionChangedRef,
+              emittedScrRefsRef,
             );
           }
           return false;
@@ -203,7 +224,7 @@ function $findAndSetChapterAndVerse(
   chapterNum: number,
   verseNum: number,
   onScrRefChange: (scrRef: SerializedVerseRef) => void,
-  hasSelectionChangedRef: MutableRefObject<boolean>,
+  emittedScrRefsRef: MutableRefObject<{ chapterNum: number; verseNum: number }[]>,
 ) {
   const selection = $getSelection();
   const startNode = getSelectionStartNode(selection);
@@ -223,9 +244,8 @@ function $findAndSetChapterAndVerse(
 
   const hasChapterChanged = chapterNode && selectedChapterNum !== chapterNum;
   const hasVerseChanged = !isVerseInCurrentRange;
-  hasSelectionChangedRef.current = !!(hasChapterChanged || hasVerseChanged);
 
-  if (hasSelectionChangedRef.current) {
+  if (hasChapterChanged || hasVerseChanged) {
     const scrRef: SerializedVerseRef = {
       book,
       chapterNum: selectedChapterNum,
@@ -234,6 +254,11 @@ function $findAndSetChapterAndVerse(
     if (effectiveVerse != null && effectiveVerseNum.toString() !== effectiveVerse) {
       scrRef.verse = effectiveVerse;
     }
+    // Record what we emitted BEFORE handing it to the host, so the eventual prop echo is
+    // recognized as our own no matter what selection changes happen during the round trip.
+    const emitted = emittedScrRefsRef.current;
+    emitted.push({ chapterNum: selectedChapterNum, verseNum: effectiveVerseNum });
+    if (emitted.length > 8) emitted.shift();
     onScrRefChange(scrRef);
   }
 }
