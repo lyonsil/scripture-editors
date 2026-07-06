@@ -7,6 +7,7 @@ import {
   $getSelection,
   $isTextNode,
   COMMAND_PRIORITY_LOW,
+  EditorState,
   SELECTION_CHANGE_COMMAND,
 } from "lexical";
 import { MutableRefObject, useEffect, useRef } from "react";
@@ -16,6 +17,7 @@ import {
   $findThisChapter,
   $isBookNode,
   $isParaNode,
+  $isSomeChapterNode,
   BookNode,
   CURSOR_CHANGE_TAG,
   getSelectionStartNode,
@@ -82,7 +84,19 @@ export default function ScriptureReferencePlugin({
       mergeRegister(
         editor.registerMutationListener(
           BookNode,
-          (nodeMutations) => {
+          (nodeMutations, { prevEditorState }) => {
+            // Task 15 (runtime falsification #2): a whole-state external replace — LoadStatePlugin
+            // applying the PDP echo of this editor's own edit, ~150-250ms after a keystroke —
+            // recreates every node, so "created" fires here on EVERY echo, not just genuine loads.
+            // Pre-fix that repositioned the caret to the verse start mid-typing (QA items 1-4's
+            // observed `\s1`@0 yank; live commit-tag tracing pinned it to this listener, not the
+            // incoming-scrRef effect) and dragged DOM focus out of the footnote popover (item 7
+            // tail). Positioning belongs to genuine DOCUMENT changes only — initial load (previous
+            // state has no book) and book/chapter navigation — so skip when the previous state
+            // already held this same book + chapter.
+            const prevIdentity = getBookChapterIdentity(prevEditorState);
+            const nextIdentity = getBookChapterIdentity(editor.getEditorState());
+            if (prevIdentity === nextIdentity) return;
             editor.update(
               () => {
                 for (const [nodeKey, mutation] of nodeMutations) {
@@ -190,6 +204,16 @@ export default function ScriptureReferencePlugin({
   }, [editor]);
 
   return null;
+}
+
+/** `book|chapter` identity of a state's document, for detecting same-document reloads. */
+function getBookChapterIdentity(editorState: EditorState): string {
+  return editorState.read(() => {
+    const children = $getRoot().getChildren();
+    const book = children.find($isBookNode);
+    const chapter = children.find($isSomeChapterNode);
+    return `${book?.getCode() ?? ""}|${chapter?.getNumber() ?? ""}`;
+  });
 }
 
 function $moveCursorToVerseStart(
