@@ -51,6 +51,13 @@ export default function ScriptureReferencePlugin({
   const hasSelectionChangedRef = useRef(false);
   /** Prevents the `scrRef` updating again after the cursor has moved. */
   const hasCursorMovedRef = useRef(false);
+  /**
+   * Chapter of an incoming `scrRef` whose content hasn't loaded into the editor yet. While set,
+   * the selection settling at the start of the newly loaded chapter must not be reported as a
+   * user move (it would clobber the target verse to 0). Cleared when the BookNode "created"
+   * cursor move resolves the navigation or the user moves the cursor elsewhere.
+   */
+  const pendingChapterNumRef = useRef<number | undefined>(undefined);
   const { book, chapterNum, verseNum } = scrRef;
   /** Latest scrRef for book sync (avoids re-registering listeners when chapter/verse changes). */
   const scrRefRef = useRef(scrRef);
@@ -75,7 +82,9 @@ export default function ScriptureReferencePlugin({
                 for (const [nodeKey, mutation] of nodeMutations) {
                   const bookNode = $getNodeByKey<BookNode>(nodeKey);
                   if (bookNode && $isBookNode(bookNode) && mutation === "created") {
-                    $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef);
+                    const result = $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef);
+                    // The navigation is resolved unless the chapter still hasn't loaded.
+                    if (result !== "chapterNotFound") pendingChapterNumRef.current = undefined;
                   }
                 }
               },
@@ -113,9 +122,13 @@ export default function ScriptureReferencePlugin({
   useEffect(() => {
     if (hasSelectionChangedRef.current) hasSelectionChangedRef.current = false;
     else {
-      editor.update(() => $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef), {
-        tag: CURSOR_CHANGE_TAG,
-      });
+      editor.update(
+        () => {
+          const result = $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef);
+          pendingChapterNumRef.current = result === "chapterNotFound" ? chapterNum : undefined;
+        },
+        { tag: CURSOR_CHANGE_TAG },
+      );
     }
   }, [editor, chapterNum, verseNum]);
 
@@ -133,6 +146,7 @@ export default function ScriptureReferencePlugin({
               verseNum,
               onScrRefChange,
               hasSelectionChangedRef,
+              pendingChapterNumRef,
             );
           }
           return false;
@@ -165,20 +179,21 @@ function $moveCursorToVerseStart(
   chapterNum: number,
   verseNum: number,
   hasCursorMovedRef: MutableRefObject<boolean>,
-) {
+): "moved" | "alreadyInRange" | "chapterNotFound" | "verseNotFound" {
   const startNode = getSelectionStartNode($getSelection());
   const selectedVerse = $findThisVerse(startNode)?.getNumber();
-  if (isVerseRange(selectedVerse) && isVerseInRange(verseNum, selectedVerse)) return;
+  if (isVerseRange(selectedVerse) && isVerseInRange(verseNum, selectedVerse))
+    return "alreadyInRange";
 
   const children = $getRoot().getChildren();
   const chapterNode = $findChapter(children, chapterNum);
   const nodesInChapter = removeNodesBeforeNode(children, chapterNode);
   const nextChapterNode = $findNextChapter(nodesInChapter, !!chapterNode);
-  if ((nextChapterNode && !chapterNode) || !chapterNode) return;
+  if ((nextChapterNode && !chapterNode) || !chapterNode) return "chapterNotFound";
 
   removeNodeAndAfter(nodesInChapter, nextChapterNode);
   const verseOrParaNode = $findVerseOrPara(nodesInChapter, verseNum);
-  if (!verseOrParaNode) return;
+  if (!verseOrParaNode) return "verseNotFound";
 
   if ($isParaNode(verseOrParaNode)) {
     const firstChild = verseOrParaNode.getFirstChild();
@@ -186,6 +201,7 @@ function $moveCursorToVerseStart(
     else verseOrParaNode.select(0, 0);
   } else verseOrParaNode.selectNext(0, 0);
   hasCursorMovedRef.current = true;
+  return "moved";
 }
 
 function $findAndSetChapterAndVerse(
@@ -194,6 +210,7 @@ function $findAndSetChapterAndVerse(
   verseNum: number,
   onScrRefChange: (scrRef: SerializedVerseRef) => void,
   hasSelectionChangedRef: MutableRefObject<boolean>,
+  pendingChapterNumRef: MutableRefObject<number | undefined>,
 ) {
   const selection = $getSelection();
   const startNode = getSelectionStartNode(selection);
@@ -207,6 +224,18 @@ function $findAndSetChapterAndVerse(
     verseNode ?? undefined,
     selection,
   );
+
+  const pendingChapterNum = pendingChapterNumRef.current;
+  if (pendingChapterNum !== undefined) {
+    // A navigation to a chapter that hadn't loaded is in flight. The selection settling at the
+    // start of the newly loaded chapter (or before any chapter) is not a user move - don't
+    // report it; the BookNode "created" cursor move completes the navigation. Any other
+    // position is a genuine user move that abandons the pending navigation.
+    const isNavigationSettle =
+      !chapterNode || (selectedChapterNum === pendingChapterNum && effectiveVerseNum === 0);
+    if (isNavigationSettle) return;
+    pendingChapterNumRef.current = undefined;
+  }
   const isVerseInCurrentRange = effectiveVerse
     ? isVerseInRange(verseNum, effectiveVerse)
     : verseNum === effectiveVerseNum;

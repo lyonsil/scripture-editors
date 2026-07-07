@@ -161,6 +161,66 @@ describe("ScriptureReferencePlugin", () => {
       expect(mockOnScrRefChange).not.toHaveBeenCalled();
     });
 
+    it("should not report verse 0 when the target chapter loads after the scrRef change", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      // Active cursor in the content - the essential ingredient for the settle race.
+      updateSelection(editor, firstVerseTextNode, 2);
+      // Consume hasCursorMovedRef (set by the initial cursor-move effect), as the
+      // selectionchange from the user's click would in the app, then drain the native
+      // selectionchange task jsdom queued for the click so it can't fire mid-navigation.
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      // Navigate to a chapter that isn't in the editor yet - the cursor can't move.
+      await setScrRef({ ...scrRef, chapterNum: 2, verseNum: 3 });
+
+      // The chapter 2 USJ loads: content is replaced and the selection settles at the start of
+      // the new content (as the browser does when the selection's nodes are destroyed). The
+      // plugin's verse mutation listener then dispatches SELECTION_CHANGE_COMMAND before the
+      // BookNode "created" listener can run the corrective cursor move.
+      let verseThreeTextNode: TextNode | undefined;
+      await act(async () => {
+        editor.update(() => {
+          const sectionTextNode = $createTextNode("Section Text");
+          verseThreeTextNode = $createTextNode("verse three text ");
+          $getRoot()
+            .clear()
+            .append(
+              $createBookNode("GEN").append($createTextNode("Test Book")),
+              $createImmutableChapterNode("2"),
+              $createParaNode("s1").append(sectionTextNode),
+              $createParaNode().append(
+                $createImmutableVerseNode("1"),
+                $createTextNode("verse one text "),
+              ),
+              $createParaNode().append(
+                $createImmutableVerseNode("2"),
+                $createTextNode("verse two text "),
+              ),
+              $createParaNode().append($createImmutableVerseNode("3"), verseThreeTextNode),
+            );
+          sectionTextNode.select(0, 0);
+        });
+        // Let any native selectionchange tasks from the load and corrective move fire.
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      // The settle must not be reported as a user move - it would clobber the verse to 0.
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+      // The BookNode "created" corrective move still completes the navigation to 2:3.
+      editor.getEditorState().read(() => {
+        // `verseThreeTextNode` is assigned in the update above.
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        $expectSelectionToBe(verseThreeTextNode!, 0);
+      });
+    });
+
     it("should report verse 0 when cursor is on verse 1 number (before verse content)", async () => {
       const { editor } = await testEnvironment(scrRef, mockOnScrRefChange);
       let verse1Key: string | undefined;
