@@ -27,7 +27,7 @@ import {
 } from "lexical";
 import type { RangeSelection, BaseSelection } from "lexical";
 import { useEffect, useState } from "react";
-import { $createBookNode, $createImmutableChapterNode, $createParaNode } from "shared";
+import { $createBookNode, $createImmutableChapterNode, $createParaNode, $isBookNode } from "shared";
 import { $createImmutableVerseNode, usjReactNodes } from "shared-react";
 
 beforeAll(() => {
@@ -415,6 +415,53 @@ describe("ScriptureReferencePlugin", () => {
       editor.getEditorState().read(() => {
         $expectSelectionToBe(secondVerseTextNode, 0);
       });
+    });
+
+    it("ignores a superseded book's document landing during a newer navigation", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // GEN -> EXO 3:2 -> LEV 5:1 in quick succession; then EXO's USJ lands late.
+      await setScrRef({ book: "EXO", chapterNum: 3, verseNum: 2 });
+      await setScrRef({ book: "LEV", chapterNum: 5, verseNum: 1 });
+      await swapDocument(editor, () => $appendScrRefPluginFixture("EXO"));
+      await flushQueuedEvents();
+
+      // The late EXO arrival must not hijack the LEV navigation: no emission at all.
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+    });
+
+    it("does not echo the stale book when its BookNode is edited during a cross-book navigation", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // Host navigates GEN -> EXO 1:2; GEN's document is still mounted, awaiting EXO's USJ.
+      await setScrRef({ book: "EXO", chapterNum: 1, verseNum: 2 });
+
+      // A structural edit clones GEN's BookNode ("updated" mutation) - e.g. a remote delta on the
+      // \id line. Pre-fix, this re-emitted {book: GEN, chapterNum: 1, verseNum: 2}.
+      await act(async () => {
+        editor.update(() => {
+          const bookNode = $getRoot().getChildren().find($isBookNode);
+          bookNode?.append($createTextNode(" edited"));
+        });
+      });
+      await flushQueuedEvents();
+
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+    });
+
+    it("syncs from the first BookNode only when a document has strays", async () => {
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // A stray second BookNode (malformed USJ / cross-editor paste) appears. The first (GEN)
+      // matches scrRef, so nothing may be emitted - the stray EXO must not drive a correction.
+      await act(async () => {
+        editor.update(() => {
+          $getRoot().append($createBookNode("EXO").append($createTextNode("Stray")));
+        });
+      });
+      await flushQueuedEvents();
+
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
     });
   });
 });
