@@ -28,6 +28,22 @@ import { useEffect, useState } from "react";
 import { $createBookNode, $createImmutableChapterNode, $createParaNode } from "shared";
 import { $createImmutableVerseNode, usjReactNodes } from "shared-react";
 
+beforeAll(() => {
+  // jsdom has no layout engine, so it never implemented `Range.getBoundingClientRect` (unlike
+  // `Element.getBoundingClientRect`, which jsdom stubs to an empty rect). Lexical's
+  // updateDOMSelection reads it on the scroll-into-view path: for a collapsed selection it
+  // resolves `selectionTarget` to either an element child (offset lookup) or, when the native
+  // DOM selection doesn't resolve to an element boundary, `domSelection.getRangeAt(0)` - a Range
+  // over a Text node, which is what the plugin's document-swap cursor placement
+  // (`verseOrParaNode.select(0, 0)` in $moveCursorToVerseStart) produces here. Without this shim
+  // that call throws "selectionTarget.getBoundingClientRect is not a function" from inside
+  // Lexical's async $commitPendingUpdates (see node_modules/lexical/Lexical.dev.mjs:7931),
+  // outside any test's promise chain, so it surfaces as an unhandled error rather than a test
+  // failure. An empty DOMRect is the standard, semantically-truthful stand-in: jsdom has no real
+  // layout to report.
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+});
+
 let sectionTextNode: TextNode;
 let firstVerseTextNode: TextNode;
 let secondVerseTextNode: TextNode;
@@ -210,6 +226,93 @@ describe("ScriptureReferencePlugin", () => {
       );
     });
   });
+
+  describe("Characterization (pinned behavior, old and new implementation)", () => {
+    it("reports a genuine selection change in another verse", async () => {
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange);
+      // First dispatch consumes the mount cursor-placement suppression in the old code and is a
+      // no-op report (position == scrRef) in the new code.
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      mockOnScrRefChange.mockClear();
+
+      updateSelection(editor, secondVerseTextNode, 2);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      await flushQueuedEvents();
+
+      expect(mockOnScrRefChange).toHaveBeenCalled();
+      // Under a non-echoing test host the pre-rework implementation may report the same position a
+      // second time when jsdom's queued native selectionchange replays (the host never updates the
+      // prop, so the position still differs from it). Identical duplicates are tolerated by this pin;
+      // any call with a DIFFERENT payload is a regression.
+      mockOnScrRefChange.mock.calls.forEach(([reported]) => {
+        expect(reported).toMatchObject({ book: "GEN", chapterNum: 1, verseNum: 2 });
+      });
+    });
+
+    it("does not move the caret when our own report echoes back as the prop", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      updateSelection(editor, secondVerseTextNode, 5);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(expect.objectContaining({ verseNum: 2 }));
+
+      // The host reflects our report back verbatim - the caret must stay exactly where it was
+      // (mid-verse, offset 5), not snap to the verse start.
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 2 });
+      await flushQueuedEvents();
+
+      editor.getEditorState().read(() => {
+        $expectSelectionToBe(secondVerseTextNode, 5);
+      });
+    });
+
+    it("corrects the host's book exactly once on an in-editor document swap", async () => {
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      await swapDocument(editor, () => $appendScrRefPluginFixture("EXO"));
+      await flushQueuedEvents();
+
+      expect(mockOnScrRefChange).toHaveBeenCalledTimes(1);
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(
+        expect.objectContaining({ book: "EXO", chapterNum: 1, verseNum: 1 }),
+      );
+    });
+
+    it("reports 1:0 for a click in book-intro content before the first chapter", async () => {
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      mockOnScrRefChange.mockClear();
+      let bookTitleTextNode: TextNode | undefined;
+      editor.getEditorState().read(() => {
+        const bookNode = $getRoot().getFirstChild();
+        if (bookNode && $isElementNode(bookNode)) {
+          const child = bookNode.getFirstChild();
+          if (child instanceof TextNode) bookTitleTextNode = child;
+        }
+      });
+      if (!bookTitleTextNode) throw new Error("fixture book title not found");
+
+      updateSelection(editor, bookTitleTextNode, 2);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+
+      // Content before \c 1 addresses as chapter 1 verse 0 (USFM convention).
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(
+        expect.objectContaining({ book: "GEN", chapterNum: 1, verseNum: 0 }),
+      );
+    });
+  });
 });
 
 function $defaultInitialEditorState() {
@@ -313,8 +416,6 @@ async function testEnvironment(
  * setTimeout(0), and the plugin defers cursor placement by a microtask, so tests that assert
  * "nothing further happens" must flush both before asserting quiescence.
  */
-// TODO(task-2): remove disable
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 async function flushQueuedEvents() {
   await act(async () => {
     await new Promise((resolve) => {
@@ -327,8 +428,6 @@ async function flushQueuedEvents() {
  * Replace the whole document in one update - the same shape LoadStatePlugin's setEditorState
  * swap produces (old BookNode destroyed + new BookNode created in a single mutation batch).
  */
-// TODO(task-2): remove disable
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 async function swapDocument(editor: LexicalEditor, $newState: () => void) {
   await act(async () => {
     editor.update(() => {
