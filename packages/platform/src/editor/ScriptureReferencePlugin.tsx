@@ -33,7 +33,72 @@ import {
   ImmutableVerseNode,
 } from "shared-react";
 
-// NOTE: Task 8 replaces this line with the full invariants header block.
+/*
+ * ============================================================================================
+ * HOW THIS PLUGIN WORKS - READ BEFORE CHANGING ANYTHING
+ * ============================================================================================
+ *
+ * Contract: the host owns `scrRef`; this plugin (a) applies scrRef changes to the caret and
+ * (b) reports genuine user caret moves back via `onScrRefChange`. Exactly two emission shapes
+ * exist, both produced only by `report()`:
+ *   - position report: chapter + verse read from the loaded document in ONE snapshot, with the
+ *     book from that same snapshot's BookNode - falling back to the scrRef prop's book ONLY
+ *     when the document has no book code (a book-less document cannot name its own book, and
+ *     corrections never fire there, so the prop is the sole authority);
+ *   - book correction: { ...scrRef, book: <document's book> } - the one deliberate mixed-source
+ *     shape ("keep your position, fix the book"), for documents whose book differs from scrRef.
+ *
+ * Why this file is shaped the way it is - three async signals meet here, plus a feedback loop:
+ *   1. the scrRef prop (the host's intent - never wrong, but everything else lags it);
+ *   2. document content (arrives a USJ-load later than the intent it belongs to; a SUPERSEDED
+ *      navigation's document can land after a NEWER navigation started);
+ *   3. selection events (browser macrotasks; can describe positions that are already obsolete);
+ *   4. our own emissions return as the scrRef prop (the echo loop).
+ *
+ * The races these caused (regression tests exist for each):
+ *   R1 echo treated as navigation      -> caret yanked mid-typing
+ *   R2 settle reported as a user move  -> verse resets to 0 (e.g. 78:9 -> 78:0 on reattach)
+ *   R3 stale queued selectionchange    -> rapid navigation hijacked back to a previous target
+ *   R4 superseded document lands late  -> navigation hijacked to an abandoned target
+ *   R5 mixed-source emissions          -> references that describe no real position
+ *   R6 doc mutations mid-navigation    -> old book echoed during cross-book navigation
+ *
+ * The machine: phase is "idle" or "navigating" (see NavPhase). While "navigating", this plugin
+ * emits NOTHING (kills R2, R3, R4, R6). The window opens on any external scrRef change or after
+ * emitting a book correction; it closes on real user input (pointerdown/keydown on the root) or
+ * when one of our own emissions echoes back as the prop. `pendingEchoes` (a FIFO, deliberately
+ * not a boolean or a single slot) recognizes echoes (kills R1). `report()` enforces the two
+ * emission shapes and dedupes (kills R5). `$resolvePosition` refuses to describe positions the
+ * document cannot address; content before the first chapter of a loaded document addresses as
+ * chapter 1 verse 0 by USFM convention - verse 0 is DATA here, never a sentinel.
+ *
+ * Invariants (each backed by a named test in ScriptureReferencePlugin.test.tsx):
+ *   I1 single-source        position reports come from one document snapshot (book falls back
+ *                           to the prop only when the document has no book code)
+ *   I2 navigating-silence   zero emissions while navigating
+ *   I3 echo-inert           echoed props never move the caret nor open a window
+ *   I4 user-report          after user input, the next differing selection always reports
+ *   I5 resolved-position    never emit a position the document cannot address
+ *   I6 placement-book-gate  prop-driven placement never moves the caret in a different book's
+ *                           document; arrival-driven placement targets the arriving document only
+ *   I7 mount-correction     a mounted document with a mismatched book corrects the host once
+ *   I8 verse-0-is-data      verse 0 reports from idle and applies as a target
+ *
+ * UNSAFE without re-running the full test suite AND the live Platform.Bible repros:
+ *   - re-registering any listener on chapter/verse deps (skipInitialization replay fires against
+ *     whatever document happens to be mounted - this exact mistake caused the NUM 27:1 bug);
+ *   - emitting anything while phase === "navigating" (no "genuine jump" carve-outs: every such
+ *     carve-out forces settle-shape classification, which is how verse-0 sentinels are born);
+ *   - collapsing pendingEchoes to a boolean or single slot (two reports can be in flight);
+ *   - building an emission from more than one source (except the book-correction shape and
+ *     I1's documented no-book fallback).
+ *
+ * SAFE (additive) changes:
+ *   - adding events that close the window (e.g. "beforeinput" for IME/voice input);
+ *   - placement internals ($moveCursorToVerseStart), as long as it stays a pure caret move;
+ *   - additional validity checks before report().
+ * ============================================================================================
+ */
 
 /** "idle": selection changes are the user's. "navigating": an external scrRef change (or a book
  * correction we emitted) is still being applied; every emission is suppressed until real user

@@ -550,6 +550,57 @@ describe("ScriptureReferencePlugin", () => {
         expect(startNode?.getTextContent()).not.toBe("second verse text ");
       });
     });
+
+    it("falls back to the prop book for position reports when the document has no book code", async () => {
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange, () =>
+        $appendScrRefPluginFixture(""),
+      );
+      await flushQueuedEvents();
+      mockOnScrRefChange.mockClear();
+      await pressEditor(editor);
+
+      let emptyCodeVerse2Text: TextNode | undefined;
+      editor.getEditorState().read(() => {
+        const para = $getRoot().getChildAtIndex(4); // book, chapter, section, verse-1 para, verse-2 para
+        if (para && $isElementNode(para)) {
+          const last = para.getLastChild();
+          if (last instanceof TextNode) emptyCodeVerse2Text = last;
+        }
+      });
+      if (!emptyCodeVerse2Text) throw new Error("empty-code fixture verse-2 text not found");
+
+      updateSelection(editor, emptyCodeVerse2Text, 2);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+
+      // The document's BookNode has code "" - it cannot name its own book, so the report carries
+      // the prop's book (I1's documented fallback) with the document's chapter/verse.
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(
+        expect.objectContaining({ book: "GEN", chapterNum: 1, verseNum: 2 }),
+      );
+    });
+
+    it("emits nothing for a selection in a document with no book and no chapter (unaddressable)", async () => {
+      let looseTextNode: TextNode | undefined;
+      const { editor } = await testEnvironment(scrRef, mockOnScrRefChange, () => {
+        looseTextNode = $createTextNode("loose text outside any book or chapter");
+        $getRoot().append($createParaNode().append(looseTextNode));
+      });
+      await flushQueuedEvents();
+      mockOnScrRefChange.mockClear();
+      await pressEditor(editor);
+      if (!looseTextNode) throw new Error("loose fixture text not found");
+
+      updateSelection(editor, looseTextNode, 2);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      await flushQueuedEvents();
+
+      // I5: a document with no BookNode and no ChapterNode cannot address any position - silence.
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+    });
   });
 });
 
