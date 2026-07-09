@@ -2,14 +2,14 @@ import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext
 import { mergeRegister } from "@lexical/utils";
 import { SerializedVerseRef } from "@sillsdev/scripture";
 import {
-  $getNodeByKey,
   $getRoot,
   $getSelection,
   $isTextNode,
   COMMAND_PRIORITY_LOW,
+  LexicalEditor,
   SELECTION_CHANGE_COMMAND,
 } from "lexical";
-import { MutableRefObject, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import {
   $findChapter,
   $findNextChapter,
@@ -33,6 +33,175 @@ import {
   ImmutableVerseNode,
 } from "shared-react";
 
+// NOTE: Task 8 replaces this line with the full invariants header block.
+
+/** "idle": selection changes are the user's. "navigating": an external scrRef change (or a book
+ * correction we emitted) is still being applied; every emission is suppressed until real user
+ * input on the editor ends the window or our own echo returns. */
+type NavPhase = "idle" | "navigating";
+
+/** All plugin state plus the latest wiring values, one mutable object shared by the handlers. */
+interface Machine {
+  phase: NavPhase;
+  /** Emissions not yet seen back as the `scrRef` prop (FIFO, newest last). A queue, not a slot:
+   * two reports can be in flight before the first echo returns. */
+  pendingEchoes: SerializedVerseRef[];
+  scrRef: SerializedVerseRef;
+  onScrRefChange: (scrRef: SerializedVerseRef) => void;
+}
+
+const MAX_PENDING_ECHOES = 8;
+
+function refsEqual(a: SerializedVerseRef, b: SerializedVerseRef): boolean {
+  return (
+    a.book === b.book &&
+    a.chapterNum === b.chapterNum &&
+    a.verseNum === b.verseNum &&
+    (a.verse ?? undefined) === (b.verse ?? undefined)
+  );
+}
+
+/** Consume `ref` as an echo of an earlier emission. Consuming closes any open window: a returned
+ * echo means the host and editor agree. Returns false when `ref` is not ours. */
+function consumePendingEcho(machine: Machine, ref: SerializedVerseRef): boolean {
+  const index = machine.pendingEchoes.findIndex((echo) => refsEqual(echo, ref));
+  if (index < 0) return false;
+  machine.pendingEchoes.splice(0, index + 1);
+  machine.phase = "idle";
+  return true;
+}
+
+/** The only caller of `onScrRefChange`. Drops emissions equal to the current prop or to a
+ * pending echo. Returns whether an emission actually happened. */
+function report(machine: Machine, ref: SerializedVerseRef): boolean {
+  if (refsEqual(ref, machine.scrRef)) return false;
+  if (machine.pendingEchoes.some((echo) => refsEqual(echo, ref))) return false;
+  machine.pendingEchoes.push(ref);
+  if (machine.pendingEchoes.length > MAX_PENDING_ECHOES) machine.pendingEchoes.shift();
+  machine.onScrRefChange(ref);
+  return true;
+}
+
+interface ResolvedPosition {
+  /** The document's book code (first BookNode of the root); undefined when it has none. */
+  book: string | undefined;
+  chapterNum: number;
+  verseNum: number;
+  verse: string | undefined;
+}
+
+/** Resolve the selection to a position the document can address, or undefined (no selection, or
+ * an empty document). Content before the first chapter of a loaded document addresses as
+ * chapter 1 per USFM convention (its verse resolves to 0). */
+function $resolvePosition(): ResolvedPosition | undefined {
+  const selection = $getSelection();
+  const startNode = getSelectionStartNode(selection);
+  if (!startNode) return undefined;
+
+  const bookNode = $getRoot().getChildren().find($isBookNode);
+  const chapterNode = $findThisChapter(startNode);
+  if (!chapterNode && !bookNode) return undefined;
+  const chapterNum = chapterNode ? parseInt(chapterNode.getNumber() ?? "1", 10) : 1;
+
+  const verseNode = $resolveVerseNode(startNode, selection);
+  const { verseNum, verse } = $getEffectiveVerseForBcv(verseNode ?? undefined, selection);
+  return { book: bookNode?.getCode() || undefined, chapterNum, verseNum, verse };
+}
+
+/** Whether the resolved position is already what `scrRef` describes (verse-range aware). */
+function positionMatchesScrRef(position: ResolvedPosition, scrRef: SerializedVerseRef): boolean {
+  if (position.book && position.book !== scrRef.book) return false;
+  if (position.chapterNum !== scrRef.chapterNum) return false;
+  return position.verse
+    ? isVerseInRange(scrRef.verseNum, position.verse)
+    : scrRef.verseNum === position.verseNum;
+}
+
+function positionToScrRef(position: ResolvedPosition, fallbackBook: string): SerializedVerseRef {
+  const ref: SerializedVerseRef = {
+    book: position.book || fallbackBook,
+    chapterNum: position.chapterNum,
+    verseNum: position.verseNum,
+  };
+  if (position.verse != null && position.verseNum.toString() !== position.verse) {
+    ref.verse = position.verse;
+  }
+  return ref;
+}
+
+/** `propChanged`: echo of our own report, or an external navigation. */
+function onPropChanged(machine: Machine, editor: LexicalEditor, newRef: SerializedVerseRef) {
+  if (consumePendingEcho(machine, newRef)) return; // echoes never move the caret
+
+  machine.phase = "navigating";
+  machine.pendingEchoes.length = 0;
+  // Prop-driven placement gate: never move the caret inside a different book's (stale) document.
+  const contentBook = editor
+    .getEditorState()
+    .read(() => $getRoot().getChildren().find($isBookNode)?.getCode() || undefined);
+  if (!contentBook || contentBook === newRef.book) {
+    editor.update(() => $moveCursorToVerseStart(newRef.chapterNum, newRef.verseNum), {
+      tag: CURSOR_CHANGE_TAG,
+    });
+  }
+}
+
+/** `documentChanged`: the loaded document's book identity was established or changed. */
+function onDocumentChanged(
+  machine: Machine,
+  editor: LexicalEditor,
+  code: string | undefined,
+  kind: "created" | "updated",
+) {
+  if (machine.phase === "navigating") {
+    // Silence - except the arrival of the document the navigation is waiting for.
+    if (kind === "created" && code && code === machine.scrRef.book) {
+      schedulePlacement(machine, editor);
+    }
+    return;
+  }
+  // Arrival-driven placement always targets the arriving document (mount, in-editor book jump).
+  if (kind === "created") schedulePlacement(machine, editor);
+  // Book correction: "keep your position, fix the book". Emitting one opens a navigation window
+  // (the swap's own synthetic selection settle fires before the deferred placement and must be
+  // silenced); the correction's echo closes it.
+  if (code && code !== machine.scrRef.book) {
+    if (report(machine, { ...machine.scrRef, book: code })) machine.phase = "navigating";
+  }
+}
+
+/** Mutation listeners must not call editor.update synchronously (repo rule); defer one
+ * microtask, as LoadStatePlugin does. Reads the latest scrRef at execution time. */
+function schedulePlacement(machine: Machine, editor: LexicalEditor) {
+  queueMicrotask(() => {
+    editor.update(
+      () => $moveCursorToVerseStart(machine.scrRef.chapterNum, machine.scrRef.verseNum),
+      { tag: CURSOR_CHANGE_TAG },
+    );
+  });
+}
+
+/** `selectionSettled`: the caret is somewhere; the phase decides whose action that was.
+ * `position` must be resolved by the caller (inline in the SELECTION_CHANGE_COMMAND listener,
+ * not re-fetched in here via `editor.getEditorState()`): dispatchCommand always invokes that
+ * listener inside an active editor-state context - a fresh implicit update, or, for the native
+ * selectionchange path, the surrounding not-yet-committed update's pending state reused in place.
+ * Reading `editor.getEditorState()` from a plain helper like this one would instead see the
+ * *last committed* state, which on that nested/native path is one selection change stale - the
+ * very commit still in flight - so a genuine settle would compare against the old position and be
+ * silently dropped. */
+function onSelectionSettled(machine: Machine, position: ResolvedPosition | undefined) {
+  if (machine.phase === "navigating") return; // settles of an in-flight navigation are noise
+  if (!position) return; // never report a position the document cannot address
+  if (positionMatchesScrRef(position, machine.scrRef)) return;
+  report(machine, positionToScrRef(position, machine.scrRef.book));
+}
+
+/** `userInteracted`: real input ends settling; what follows is the user's. */
+function onUserInteracted(machine: Machine) {
+  machine.phase = "idle";
+}
+
 /**
  * A component (plugin) that keeps the Scripture reference updated.
  * @param scrRef - Scripture reference.
@@ -47,72 +216,37 @@ export default function ScriptureReferencePlugin({
   onScrRefChange: (scrRef: SerializedVerseRef) => void;
 }): null {
   const [editor] = useLexicalComposerContext();
-  /** Prevents the cursor being moved again after a selection has changed. */
-  const hasSelectionChangedRef = useRef(false);
-  /** Prevents the `scrRef` updating again after the cursor has moved. */
-  const hasCursorMovedRef = useRef(false);
-  const { book, chapterNum, verseNum } = scrRef;
-  /** Latest scrRef for book sync (avoids re-registering listeners when chapter/verse changes). */
-  const scrRefRef = useRef(scrRef);
-  const onScrRefChangeRef = useRef(onScrRefChange);
+  const machineRef = useRef<Machine>({ phase: "idle", pendingEchoes: [], scrRef, onScrRefChange });
+
+  // propChanged + keep wiring values fresh. Declared first so handlers below always see the
+  // latest scrRef/onScrRefChange within the same effects flush.
   useEffect(() => {
-    scrRefRef.current = scrRef;
-    onScrRefChangeRef.current = onScrRefChange;
-  }, [scrRef, onScrRefChange]);
+    const machine = machineRef.current;
+    const previous = machine.scrRef;
+    machine.scrRef = scrRef;
+    machine.onScrRefChange = onScrRefChange;
+    if (!refsEqual(previous, scrRef)) onPropChanged(machine, editor, scrRef);
+  }, [editor, scrRef, onScrRefChange]);
 
-  // Book node created: move cursor to the verse start once a new BookNode appears after the
-  // initial load (e.g. a different book's document has finished mounting). Re-registers on every
-  // chapterNum/verseNum change so the closure captures the latest target position; safe to
-  // re-register because skipInitialization: true means re-registering never replays existing
-  // BookNodes, only genuinely new "created" mutations going forward.
+  // documentChanged: the single BookNode listener, registered once per editor.
+  // skipInitialization: false replays the mounted document so mount-time placement and the
+  // mount-time book correction work. Reads the FIRST BookNode of the root only - stray extra
+  // BookNodes (malformed USJ, cross-editor paste) must not drive contradictory corrections.
   useEffect(
     () =>
       editor.registerMutationListener(
         BookNode,
         (nodeMutations) => {
-          editor.update(
-            () => {
-              for (const [nodeKey, mutation] of nodeMutations) {
-                const bookNode = $getNodeByKey<BookNode>(nodeKey);
-                if (bookNode && $isBookNode(bookNode) && mutation === "created") {
-                  $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef);
-                }
-              }
-            },
-            { tag: CURSOR_CHANGE_TAG },
-          );
-        },
-        { skipInitialization: true },
-      ),
-    [editor, chapterNum, verseNum],
-  );
-
-  // Book node sync: correct scrRef.book to match the currently loaded document's BookNode.
-  // Fires on every non-destroyed BookNode mutation (initial-mount replay + later swaps); the
-  // `code !== current.book` guard below is what makes stray firings harmless. Registered once
-  // per editor ([editor] only), NOT re-registered on chapterNum/verseNum change: the refs
-  // already keep values fresh, and re-registering would replay skipInitialization: false against
-  // the still-mounted (stale) document on every navigation, echoing the OLD book with the NEW
-  // chapter/verse back to the host.
-  useEffect(
-    () =>
-      editor.registerMutationListener(
-        BookNode,
-        (nodeMutations) => {
-          editor.update(
-            () => {
-              for (const [nodeKey, mutation] of nodeMutations) {
-                if (mutation === "destroyed") continue;
-                const bookNode = $getNodeByKey<BookNode>(nodeKey);
-                if (!bookNode || !$isBookNode(bookNode)) continue;
-                const code = bookNode.getCode();
-                const current = scrRefRef.current;
-                if (code && code !== current.book) {
-                  onScrRefChangeRef.current({ ...current, book: code });
-                }
-              }
-            },
-            { tag: CURSOR_CHANGE_TAG },
+          const kinds = [...nodeMutations.values()];
+          if (!kinds.some((kind) => kind !== "destroyed")) return;
+          const code = editor
+            .getEditorState()
+            .read(() => $getRoot().getChildren().find($isBookNode)?.getCode() || undefined);
+          onDocumentChanged(
+            machineRef.current,
+            editor,
+            code,
+            kinds.includes("created") ? "created" : "updated",
           );
         },
         { skipInitialization: false },
@@ -120,37 +254,18 @@ export default function ScriptureReferencePlugin({
     [editor],
   );
 
-  // Scripture Reference changed
-  useEffect(() => {
-    if (hasSelectionChangedRef.current) hasSelectionChangedRef.current = false;
-    else {
-      editor.update(() => $moveCursorToVerseStart(chapterNum, verseNum, hasCursorMovedRef), {
-        tag: CURSOR_CHANGE_TAG,
-      });
-    }
-  }, [editor, chapterNum, verseNum]);
-
-  // Selection changed
+  // selectionSettled
   useEffect(
     () =>
       editor.registerCommand(
         SELECTION_CHANGE_COMMAND,
         () => {
-          if (hasCursorMovedRef.current) hasCursorMovedRef.current = false;
-          else {
-            $findAndSetChapterAndVerse(
-              book,
-              chapterNum,
-              verseNum,
-              onScrRefChange,
-              hasSelectionChangedRef,
-            );
-          }
+          onSelectionSettled(machineRef.current, $resolvePosition());
           return false;
         },
         COMMAND_PRIORITY_LOW,
       ),
-    [editor, book, chapterNum, verseNum, onScrRefChange],
+    [editor],
   );
 
   // Verse node destroyed - SELECTION_CHANGE_COMMAND won't fire if the cursor position didn't
@@ -169,14 +284,22 @@ export default function ScriptureReferencePlugin({
     );
   }, [editor]);
 
+  // userInteracted: pointer/keyboard on the editor root is the only reliable signal that
+  // programmatic settling is over and selection changes are the user's again.
+  useEffect(() => {
+    const handleUserInput = () => onUserInteracted(machineRef.current);
+    return editor.registerRootListener((rootElement, prevRootElement) => {
+      prevRootElement?.removeEventListener("pointerdown", handleUserInput);
+      prevRootElement?.removeEventListener("keydown", handleUserInput);
+      rootElement?.addEventListener("pointerdown", handleUserInput);
+      rootElement?.addEventListener("keydown", handleUserInput);
+    });
+  }, [editor]);
+
   return null;
 }
 
-function $moveCursorToVerseStart(
-  chapterNum: number,
-  verseNum: number,
-  hasCursorMovedRef: MutableRefObject<boolean>,
-) {
+function $moveCursorToVerseStart(chapterNum: number, verseNum: number) {
   const startNode = getSelectionStartNode($getSelection());
   const selectedVerse = $findThisVerse(startNode)?.getNumber();
   if (isVerseRange(selectedVerse) && isVerseInRange(verseNum, selectedVerse)) return;
@@ -196,45 +319,4 @@ function $moveCursorToVerseStart(
     if ($isTextNode(firstChild)) firstChild.select(0, 0);
     else verseOrParaNode.select(0, 0);
   } else verseOrParaNode.selectNext(0, 0);
-  hasCursorMovedRef.current = true;
-}
-
-function $findAndSetChapterAndVerse(
-  book: string,
-  chapterNum: number,
-  verseNum: number,
-  onScrRefChange: (scrRef: SerializedVerseRef) => void,
-  hasSelectionChangedRef: MutableRefObject<boolean>,
-) {
-  const selection = $getSelection();
-  const startNode = getSelectionStartNode(selection);
-  if (!startNode) return;
-
-  const chapterNode = $findThisChapter(startNode);
-  const selectedChapterNum = parseInt(chapterNode?.getNumber() ?? "1", 10);
-  const verseNode = $resolveVerseNode(startNode, selection);
-
-  const { verseNum: effectiveVerseNum, verse: effectiveVerse } = $getEffectiveVerseForBcv(
-    verseNode ?? undefined,
-    selection,
-  );
-  const isVerseInCurrentRange = effectiveVerse
-    ? isVerseInRange(verseNum, effectiveVerse)
-    : verseNum === effectiveVerseNum;
-
-  const hasChapterChanged = chapterNode && selectedChapterNum !== chapterNum;
-  const hasVerseChanged = !isVerseInCurrentRange;
-  hasSelectionChangedRef.current = !!(hasChapterChanged || hasVerseChanged);
-
-  if (hasSelectionChangedRef.current) {
-    const scrRef: SerializedVerseRef = {
-      book,
-      chapterNum: selectedChapterNum,
-      verseNum: effectiveVerseNum,
-    };
-    if (effectiveVerse != null && effectiveVerseNum.toString() !== effectiveVerse) {
-      scrRef.verse = effectiveVerse;
-    }
-    onScrRefChange(scrRef);
-  }
 }

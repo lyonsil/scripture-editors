@@ -23,7 +23,9 @@ import {
   SELECTION_CHANGE_COMMAND,
   $createTextNode,
   LexicalEditor,
+  $getSelection,
 } from "lexical";
+import type { RangeSelection, BaseSelection } from "lexical";
 import { useEffect, useState } from "react";
 import { $createBookNode, $createImmutableChapterNode, $createParaNode } from "shared";
 import { $createImmutableVerseNode, usjReactNodes } from "shared-react";
@@ -313,6 +315,37 @@ describe("ScriptureReferencePlugin", () => {
       );
     });
   });
+
+  describe("Navigation races", () => {
+    it("emits nothing while an external navigation to a not-yet-loaded chapter settles, then lands on the target", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // Host navigates to GEN 2:9; chapter 2's content has not loaded (document still chapter 1).
+      await setScrRef({ book: "GEN", chapterNum: 2, verseNum: 9 });
+
+      // The editor settles the caret somewhere in the stale content (e.g. the section head) and a
+      // selectionchange fires - the pre-fix code reports this settle as a user move (verse 0 /
+      // wrong chapter), corrupting the navigation.
+      updateSelection(editor, sectionTextNode, 0);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      await flushQueuedEvents();
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+
+      // Chapter 2's document arrives (full swap, like LoadStatePlugin).
+      await swapDocument(editor, $chapter2State);
+      await flushQueuedEvents();
+
+      // The caret landed on the navigation target and nothing was ever echoed to the host.
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+      editor.getEditorState().read(() => {
+        const selection = $getSelection();
+        const startNode = getSelectionStartNodeForTest(selection);
+        expect(startNode?.getTextContent()).toBe("verse nine ");
+      });
+    });
+  });
 });
 
 function $defaultInitialEditorState() {
@@ -343,6 +376,17 @@ function $appendScrRefPluginFixture(bookCode: BookCode | "") {
       $createImmutableVerseNode("3-4"),
       $createTextNode("third verse text "),
     ),
+  );
+}
+
+/** A GEN document holding only chapter 2 (verses 8-10), as a chapter-level load would produce. */
+function $chapter2State() {
+  $getRoot().append(
+    $createBookNode("GEN").append($createTextNode("Test Book")),
+    $createImmutableChapterNode("2"),
+    $createParaNode().append($createImmutableVerseNode("8"), $createTextNode("verse eight ")),
+    $createParaNode().append($createImmutableVerseNode("9"), $createTextNode("verse nine ")),
+    $createParaNode().append($createImmutableVerseNode("10"), $createTextNode("verse ten ")),
   );
 }
 
@@ -444,4 +488,9 @@ async function pressEditor(editor: LexicalEditor) {
   await act(async () => {
     editor.getRootElement()?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
   });
+}
+
+function getSelectionStartNodeForTest(selection: BaseSelection | null) {
+  if (!selection || !("anchor" in selection)) return undefined;
+  return (selection as RangeSelection).anchor.getNode();
 }
