@@ -307,3 +307,42 @@ async function testEnvironment(
   // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
   return { editor: editor!, setScrRef };
 }
+
+/**
+ * Flush queued macrotasks + microtasks inside act(). jsdom fires native `selectionchange` via
+ * setTimeout(0), and the plugin defers cursor placement by a microtask, so tests that assert
+ * "nothing further happens" must flush both before asserting quiescence.
+ */
+// TODO(task-2): remove disable
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+async function flushQueuedEvents() {
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+/**
+ * Replace the whole document in one update - the same shape LoadStatePlugin's setEditorState
+ * swap produces (old BookNode destroyed + new BookNode created in a single mutation batch).
+ */
+// TODO(task-2): remove disable
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+async function swapDocument(editor: LexicalEditor, $newState: () => void) {
+  await act(async () => {
+    editor.update(() => {
+      $getRoot().clear();
+      $newState();
+    });
+  });
+}
+
+/** Simulate genuine user input on the editor root (what ends a navigation window). */
+// TODO(task-2): remove disable
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+async function pressEditor(editor: LexicalEditor) {
+  await act(async () => {
+    editor.getRootElement()?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+  });
+}
