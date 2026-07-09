@@ -77,12 +77,22 @@ import {
  *                           to the prop only when the document has no book code)
  *   I2 navigating-silence   zero emissions while navigating
  *   I3 echo-inert           echoed props never move the caret nor open a window
- *   I4 user-report          after user input, the next differing selection always reports
+ *   I4 user-report          after user input, the next differing selection reports (sole
+ *                           exception: the pending-echo dedupe trade-off below)
  *   I5 resolved-position    never emit a position the document cannot address
  *   I6 placement-book-gate  prop-driven placement never moves the caret in a different book's
  *                           document; arrival-driven placement targets the arriving document only
  *   I7 mount-correction     a mounted document with a mismatched book corrects the host once
  *   I8 verse-0-is-data      verse 0 reports from idle and applies as a target
+ *
+ * Documented trade-offs (deliberate; do not "fix" one without weighing its counterpart):
+ *   - A late echo arriving after a newer external navigation cleared the queue is treated as a
+ *     real navigation (pinned: "treats an echo arriving after a newer external navigation...").
+ *   - A user selection equal to a STILL-PENDING echo of an earlier report is deduped, not
+ *     re-emitted - report() cannot distinguish it from the echo. The host may briefly hold a
+ *     newer ref than the caret; the next differing selection self-heals. Emitting instead would
+ *     leave a never-consumed echo in the FIFO that would later swallow a REAL navigation to that
+ *     ref - strictly worse. This is the sole exception to I4.
  *
  * UNSAFE without re-running the full test suite AND the live Platform.Bible repros:
  *   - re-registering any listener on chapter/verse deps (skipInitialization replay fires against

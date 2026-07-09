@@ -601,6 +601,39 @@ describe("ScriptureReferencePlugin", () => {
       // I5: a document with no BookNode and no ChapterNode cannot address any position - silence.
       expect(mockOnScrRefChange).not.toHaveBeenCalled();
     });
+
+    it("clears earlier pending echoes when a later report's echo returns (batched host)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await pressEditor(editor);
+      // Two reports in flight: verse 2, then verse 3 (range 3-4).
+      updateSelection(editor, secondVerseTextNode, 1);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      updateSelection(editor, thirdVerseTextNode, 4);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      expect(mockOnScrRefChange).toHaveBeenCalledTimes(2);
+      const [, [secondReport]] = mockOnScrRefChange.mock.calls;
+      mockOnScrRefChange.mockClear();
+
+      // A batching host renders only the LAST state: only the second report echoes back. Consuming
+      // it must splice through the queue (clearing the first report's pending echo too).
+      await setScrRef(secondReport);
+      await flushQueuedEvents();
+      editor.getEditorState().read(() => {
+        $expectSelectionToBe(thirdVerseTextNode, 4);
+      });
+
+      // The first report's ref must NOT linger as a pending echo: a genuine external navigation to
+      // that same ref must be APPLIED (caret moves), not swallowed as our own echo returning.
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 2 });
+      await flushQueuedEvents();
+      editor.getEditorState().read(() => {
+        $expectSelectionToBe(secondVerseTextNode, 0);
+      });
+    });
   });
 });
 
