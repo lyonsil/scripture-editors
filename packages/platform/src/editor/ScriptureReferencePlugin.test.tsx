@@ -463,6 +463,93 @@ describe("ScriptureReferencePlugin", () => {
 
       expect(mockOnScrRefChange).not.toHaveBeenCalled();
     });
+
+    it("reports the user's first click after a navigation (window closes on pointerdown)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // Navigation is still settling (chapter 2 never loads - worst case).
+      await setScrRef({ book: "GEN", chapterNum: 2, verseNum: 9 });
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+
+      // The user clicks verse 2 in the (stale) document: pointerdown fires before the click's
+      // selectionchange, so the window is closed by the time the position reports.
+      await pressEditor(editor);
+      updateSelection(editor, secondVerseTextNode, 3);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+
+      expect(mockOnScrRefChange).toHaveBeenCalledTimes(1);
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(
+        expect.objectContaining({ book: "GEN", chapterNum: 1, verseNum: 2 }),
+      );
+    });
+
+    it("applies a navigation to verse 0 (chapter top) without echoing anything", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      updateSelection(editor, secondVerseTextNode, 3);
+
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 0 });
+      await flushQueuedEvents();
+
+      // Nothing echoed; the caret left the old position toward the chapter top region.
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+      editor.getEditorState().read(() => {
+        const selection = $getSelection();
+        const startNode = getSelectionStartNodeForTest(selection);
+        expect(startNode?.getTextContent()).not.toBe("second verse text ");
+      });
+    });
+
+    it("does not swallow the first user click after navigation in a read-only editor", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await act(async () => {
+        editor.setEditable(false);
+      });
+
+      // Host navigates; in read-only editors Lexical skips the DOM-selection write, so no native
+      // selectionchange ever consumes anything. The pre-fix one-shot flag stayed armed here.
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 2 });
+
+      // First real user click must report - state-based suppression cannot wedge.
+      await pressEditor(editor);
+      // Nested dispatch mirrors Lexical's onSelectionChange delivery (document-level selectionchange
+      // is ungated by editability).
+      await act(async () => {
+        editor.update(() => {
+          const selection = $createRangeSelection();
+          selection.anchor = $createPoint(thirdVerseTextNode.getKey(), 1, "text");
+          selection.focus = $createPoint(thirdVerseTextNode.getKey(), 1, "text");
+          $setSelection(selection);
+          editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+        });
+      });
+
+      expect(mockOnScrRefChange).toHaveBeenCalledWith(
+        expect.objectContaining({ book: "GEN", chapterNum: 1, verseNum: 3, verse: "3-4" }),
+      );
+    });
+
+    it("does not move the caret into a wrong-book document arriving mid-navigation (placement gate)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      updateSelection(editor, secondVerseTextNode, 3);
+
+      // Host navigates to LEV 1:2; GEN stays mounted (LEV's document never arrives).
+      await setScrRef({ book: "LEV", chapterNum: 1, verseNum: 2 });
+
+      // A superseded EXO document arrives - the wrong book for the in-flight LEV navigation.
+      // The machine must neither emit nor place the caret at the navigation's chapter/verse
+      // inside this wrong-book document (placement targets only the navigation's own book).
+      await swapDocument(editor, () => $appendScrRefPluginFixture("EXO"));
+      await flushQueuedEvents();
+
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+      editor.getEditorState().read(() => {
+        const startNode = getSelectionStartNodeForTest($getSelection());
+        // A wrongly-fired placement would land exactly here: EXO's verse-2 text at offset 0.
+        expect(startNode?.getTextContent()).not.toBe("second verse text ");
+      });
+    });
   });
 });
 
@@ -599,8 +686,15 @@ async function swapDocument(editor: LexicalEditor, $newState: () => void) {
   });
 }
 
-/** Simulate genuine user input on the editor root (what ends a navigation window). */
+/** Simulate genuine user input on the editor root (what ends a navigation window). Flushes first:
+ * a real click can never race an *earlier, already-completed* DOM write's own native
+ * `selectionchange` notification - in a real browser that notification is effectively immediate,
+ * long before a human could physically click. jsdom instead defers it via `setTimeout(0)` (see
+ * `flushQueuedEvents`), so without this flush a still-pending echo of an earlier programmatic
+ * placement can arrive after this press has already closed the window and be misread as the
+ * user's settle. */
 async function pressEditor(editor: LexicalEditor) {
+  await flushQueuedEvents();
   await act(async () => {
     editor.getRootElement()?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
   });
