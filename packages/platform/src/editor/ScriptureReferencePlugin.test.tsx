@@ -345,6 +345,77 @@ describe("ScriptureReferencePlugin", () => {
         expect(startNode?.getTextContent()).toBe("verse nine ");
       });
     });
+
+    it("keeps the caret still when two reports echo back in order (FIFO, not a slot)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await pressEditor(editor); // ensure idle
+      // Report #1: verse 2. Report #2: verse 3 (range 3-4). Both before any echo returns.
+      updateSelection(editor, secondVerseTextNode, 1);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      updateSelection(editor, thirdVerseTextNode, 4);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      expect(mockOnScrRefChange).toHaveBeenCalledTimes(2);
+      const [firstEcho] = mockOnScrRefChange.mock.calls[0];
+      const [secondEcho] = mockOnScrRefChange.mock.calls[1];
+      mockOnScrRefChange.mockClear();
+
+      // Host echoes both, in order. Neither may move the caret off thirdVerse offset 4.
+      await setScrRef(firstEcho);
+      await setScrRef(secondEcho);
+      await flushQueuedEvents();
+
+      editor.getEditorState().read(() => {
+        $expectSelectionToBe(thirdVerseTextNode, 4);
+      });
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+    });
+
+    it("does not report a stale settle from a superseded navigation (rapid list navigation)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+
+      // Item A: GEN 1:2 (content present, cursor placed). Item B follows before A's queued
+      // selectionchange fires.
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 2 });
+      await setScrRef({ book: "GEN", chapterNum: 2, verseNum: 9 });
+
+      // A's queued settle now fires, describing the verse-2 position - obsolete. Must be silent.
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      await flushQueuedEvents();
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+
+      // B's chapter arrives and the caret lands on 2:9; still nothing echoed.
+      await swapDocument(editor, $chapter2State);
+      await flushQueuedEvents();
+      expect(mockOnScrRefChange).not.toHaveBeenCalled();
+    });
+
+    it("treats an echo arriving after a newer external navigation as external (documented trade-off)", async () => {
+      const { editor, setScrRef } = await testEnvironment(scrRef, mockOnScrRefChange);
+      await pressEditor(editor);
+      updateSelection(editor, secondVerseTextNode, 1);
+      await act(async () => {
+        editor.dispatchCommand(SELECTION_CHANGE_COMMAND, undefined);
+      });
+      const [ourReport] = mockOnScrRefChange.mock.calls[0];
+      mockOnScrRefChange.mockClear();
+
+      // A newer external navigation clears the pending-echo queue...
+      await setScrRef({ book: "GEN", chapterNum: 1, verseNum: 3 });
+      // ...so our old report arriving late is (deliberately) treated as a real navigation: the
+      // caret moves to it. Reordered host writes are the host's statement of intent.
+      await setScrRef(ourReport);
+      await flushQueuedEvents();
+
+      editor.getEditorState().read(() => {
+        $expectSelectionToBe(secondVerseTextNode, 0);
+      });
+    });
   });
 });
 
@@ -482,8 +553,6 @@ async function swapDocument(editor: LexicalEditor, $newState: () => void) {
 }
 
 /** Simulate genuine user input on the editor root (what ends a navigation window). */
-// TODO(task-2): remove disable
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 async function pressEditor(editor: LexicalEditor) {
   await act(async () => {
     editor.getRootElement()?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
